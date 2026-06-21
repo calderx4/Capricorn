@@ -1,9 +1,9 @@
 # Capricorn
 
-![version](https://img.shields.io/badge/version-v0.1.0-blue)
+![version](https://img.shields.io/badge/version-v0.2.0-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![python](https://img.shields.io/badge/python-3.12%2B-blue)
-![tests](https://img.shields.io/badge/tests-485%20passed-brightgreen)
+![tests](https://img.shields.io/badge/tests-568%20passed-brightgreen)
 
 > **原生 Function Calling 驱动的轻量通用 Agent Runtime —— 薄薄一层在 LLM 之上。**
 > 不约束它怎么做，只告诉它有什么能用，让它自己规划和决策。
@@ -35,9 +35,12 @@ Capricorn 是一个跑在 LLM 上层的**调度层**。它不硬编码业务规�
 
 - 🧩 **Vertical 系统** —— `vertical_hub/<name>/` 领域包，config 一行 `active` 开关：通用层永远在、领域层往上叠加。内置 [`note-taking`](vertical_hub/note-taking/) 范例，覆盖 tools / skills / workflows / prompts / roles / mcp.json 全部文件类型
 - 🧠 **原生 FC 循环** —— LLM → tool_calls → 并发执行 → 循环到响应，无 ReAct、无状态机
+- ⚡ **会话抢占** —— 同一会话发来新消息时自动中断上一轮 run、落盘中断标记、直接回复最新消息（CLI / WebUI / HTTP / 飞书全入口一致）
+- 🖥️ **Claude-Code 式 TUI** —— 边框分色对话框、自适应宽度、`\`+Enter 换行、后台实时渲染；非 TTY 自动降级阻塞输入
 - 👥 **Agent Teams** —— 主 Agent `spawn` executor / verifier 子 Agent，5 态任务状态机，何时拆任务由 LLM 自主决策
 - ⏰ **Cron 调度** —— once / recurring，结果推回来源渠道（飞书 / WebUI / CLI）
 - 🧠 **三层记忆 + BIA 自进化** —— session / MEMORY.md / HISTORY.md 分工；行为规则自动去重、压缩、纠偏
+- 🛠️ **后台进程工具** —— `background_start` / `background_status` / `background_stop` 起停长跑命令，`deliver_file` 把成品发回来源渠道
 - 🔒 **安全基线** —— exec 命令白名单注入防护 · 上传 per-file 大小检查 · 飞书 WebSocket 身份告警 · Gateway fail-secure 绑定
 
 > 这个版本怎么来的（通用引擎与垂直领域的合并历程）见 [版本历史](#📋-版本历史)。
@@ -118,8 +121,10 @@ Capricorn Agent ── FC 循环：LLM → tool_calls → execute → repeat
 |------|------|
 | WebUI | Streamlit 对话界面，支持文件上传 + 图片多模态 |
 | HTTP API | `POST /chat`、`/chat/stream`(SSE)、`/upload`、`/task`、`/sessions`、`/history` |
-| 飞书 Channel | WebSocket 长连接，**无需公网 IP**；收发文本/图片/表情；群聊 @触发 |
-| 可扩展 | 微信 / QQ / Telegram ——实现 `BaseChannel` 即可接入 |
+| 飞书 Channel | WebSocket 长连接，**无需公网 IP**；收文本/图片/表情 + **回推成品文件/图片**（`deliver_file` 工具，走来源对话）；群聊 @触发 |
+| 可扩展 | 微信 / QQ / Telegram ——实现 `BaseChannel` 即可接入（`send` 发文本；覆写 `send_file` 即支持发文件） |
+
+> 飞书发文件/图片需在开放平台给应用开通 `im:resource`（上传图片/文件）权限；发消息用 `im:message:send_as_bot`（`send()` 已用）。
 
 ### 核心层
 
@@ -135,7 +140,7 @@ Capricorn Agent ── FC 循环：LLM → tool_calls → execute → repeat
 
 通过 `BaseTool` 基类定义，按目录**自动发现注册**：
 
-- **builtin** —— 文件读写（offset/limit + 行号）、glob/grep 搜索、exec 命令、task/spawn/check_status/get_result、quality_check、bia_update、tasklist 等
+- **builtin** —— 文件读写（offset/limit + 行号）、glob/grep 搜索、exec 命令、task/spawn/check_status/get_result、quality_check、bia_update、tasklist、deliver_file（把成品文件发回用户对话渠道）等
 - **MCP** —— 通过 MCP 协议接入外部服务（搜索、图像理解、浏览器…）
 - **workflow** —— 多步编排的复杂任务
 
@@ -429,7 +434,7 @@ python run.py --mode gateway_with_webui
 ## 🧪 测试
 
 ```bash
-pytest tests/ -q          # 485 tests
+pytest tests/ -q          # 568 tests
 ```
 
 ---
@@ -451,6 +456,7 @@ pytest tests/ -q          # 485 tests
 
 | 版本 | 主题 |
 |------|------|
+| **v0.2.0** | **会话抢占**（新消息中断旧 run + 落盘中断标记，CLI/WebUI/HTTP/飞书全入口一致）+ **Claude-Code 式 TUI**（边框分色、自适应宽度、`\`+Enter 换行）+ **后台进程工具**（background_start/status/stop + deliver_file）+ WebUI secrets 兜底 |
 | **v0.1.0** | **X + V 合并版**：vertical 系统（`vertical_hub/` + config `active` 开关）+ note-taking 范例 vertical + 通用/垂直非对称加载 + 安全基线（exec 白名单注入防护 / 上传 per-file 检查 / 飞书身份告警 / spawn 5 态） |
 
 <details>

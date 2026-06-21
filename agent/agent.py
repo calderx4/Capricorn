@@ -20,7 +20,7 @@ from langchain_core.messages import (
 )
 from loguru import logger
 
-from core.utils import strip_thinking_tags
+from core.utils import strip_thinking_tags, repair_dangling_tool_calls
 from core import trace
 from core.prompt_utils import (
     build_tools_section, build_skills_section, build_memory_section,
@@ -133,6 +133,18 @@ class CapricornGraph:
             *[self._dict_to_message(msg) for msg in history_messages],
             human_msg,
         ]
+
+        # 消息序列自愈：历史里若有"悬空 tool_use"（发了 tool_call 但结果没落盘，
+        # 常见于工具进程崩溃/超时/断连），下一轮会被 LLM 服务端拒绝
+        # （如 Anthropic "tool call result does not follow tool call" 2013）。
+        # 在这里补一条错误 ToolMessage，既修复序列，又让 agent 重读历史时
+        # 知道当时中断在哪，而不是失忆。
+        repaired = repair_dangling_tool_calls(messages)
+        if len(repaired) != len(messages):
+            logger.warning(
+                f"[Trace] 检测到悬空 tool_use，已补 {len(repaired) - len(messages)} 条兜底 ToolMessage"
+            )
+        messages = repaired
 
         session.add_message("user", prompt_text,
                             images_count=len(images or []),
@@ -261,6 +273,33 @@ class CapricornGraph:
             })
 
             return final_response
+
+        except asyncio.CancelledError:
+            # 被抢占取消（用户发了新消息，或 /stop 端点主动取消）。
+            # CancelledError 是 BaseException 子类，不会进下面的 except Exception，
+            # 必须单独处理：落盘已完成步骤 + 追加中断标记，让下一轮读历史时
+            # agent 知道上一轮在此中断，而不是失忆或踩到悬空 tool_call。
+            # 已完成的 assistant/tool 消息在循环里每轮已落盘（save_session），
+            # 这里只需追加一条标记消息并再 save 一次确保落盘。
+            interrupt_msg = (
+                "⛔ [已中断] 用户发来了新消息，上一轮在此停止。"
+                "上方记录的是中断前已完成的步骤；请基于新消息继续。"
+            )
+            try:
+                session.add_message("system", interrupt_msg, interrupted=True)
+                self.session_manager.save_session(session)
+            except Exception:
+                logger.exception("[Trace] 落盘中断标记失败")
+            logger.info(f"[Trace] run 被抢占取消 (thread={thread_id}, iter={i + 1})")
+            trace.end_run(interrupt_msg, error=True, error_msg="preempted/cancelled")
+            # 发正常终止事件，让 SSE 客户端收到干净的结束而非半截断流
+            await safe_emit(on_event, "response", {"content": interrupt_msg})
+            await safe_emit(on_event, "run_end", {
+                "thread_id": thread_id,
+                "total_rounds": max(i + 1, 0),
+                "tools_used": tools_used,
+            })
+            raise  # 继续向上传播，让抢占方（_preempt_run）的 shield 能捕获到
 
         except Exception as e:
             logger.error(f"Agent execution failed: {e}")

@@ -173,6 +173,12 @@ class CapabilityRegistry:
         return self.tools.get_langchain_tools()
 
     async def cleanup(self):
+        # 调用各工具的 cleanup 钩子(ExecTool 在此清理后台进程等)
+        for tool in self.tools.all_tools():
+            try:
+                await tool.cleanup()
+            except Exception as e:
+                logger.warning(f"Tool '{tool.name}' cleanup failed: {e}")
         if self._mcp_manager:
             await self._mcp_manager.disconnect()
         logger.debug("CapabilityRegistry cleanup completed")

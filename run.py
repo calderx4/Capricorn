@@ -17,7 +17,6 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from agent.executor import CapricornAgent
-from agent.events import PrintEventSink
 from agent.gateway import Gateway
 from agent.notification import NotificationBus
 from agent.channels.manager import ChannelManager
@@ -67,39 +66,16 @@ class CapricornCLI:
             sys.exit(1)
 
     async def _run_interactive(self):
-        """CLI 交互模式"""
-        sink = PrintEventSink()
-        print("💡 输入 'exit' 或 'quit' 退出，'help' 查看帮助\n")
-        while True:
-            try:
-                user_input = input("👤 You: ").strip()
+        """CLI 交互模式（Claude-Code 式 TUI）。
 
-                if not user_input:
-                    continue
-                if user_input.lower() in ('exit', 'quit'):
-                    await self.agent.cleanup()
-                    print("👋 再见！")
-                    break
-                if user_input.lower() == 'help':
-                    self._show_help()
-                    continue
-                if user_input.lower() == 'clear':
-                    import os
-                    os.system('clear' if os.name == 'posix' else 'cls')
-                    continue
-
-                response = await self.agent.chat(user_input, on_event=sink.emit,
-                                                  source={"type": "cli"})
-                print(f"\n🤖 Assistant: {response}\n")
-
-            except KeyboardInterrupt:
-                print("\n")
-                await self.agent.cleanup()
-                print("👋 再见！")
-                break
-            except Exception as e:
-                logger.error(f"Error in interaction: {e}")
-                print(f"\n❌ 错误: {e}\n")
+        TTY 环境：CapricornTUI（后台 stdin reader + rich 实时渲染 + 抢占/中断）。
+        非 TTY：TUI 自动降级回阻塞 input() 循环（CI / 管道场景）。
+        """
+        from agent.cli.tui import CapricornTUI
+        try:
+            await CapricornTUI(self.agent).run()
+        finally:
+            await self.agent.cleanup()
 
     async def _run_gateway(self, webui: bool = False):
         """Gateway 模式（HTTP + Cron + Channels，可选 WebUI）"""

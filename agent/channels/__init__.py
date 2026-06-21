@@ -68,6 +68,27 @@ class BaseChannel(ABC):
         """
         ...
 
+    async def send_file(self, chat_id: str, file_path: str, filename: str | None = None) -> bool:
+        """发送文件/图片到平台。
+
+        默认不支持（返回 False）；支持附件的子类（如飞书）按需覆写。
+        Agent 的 deliver_file 工具通过 ChannelManager 调到此处。
+
+        Args:
+            chat_id: 平台侧的会话 ID
+            file_path: 待发送文件的本地路径
+            filename: 展示给用户的文件名（None 时取 file_path 的 basename）
+
+        Returns:
+            True 发送成功，False 不支持或失败
+        """
+        return False
+
+    @property
+    def supports_file_delivery(self) -> bool:
+        """该 channel 是否支持发文件/图片（用于工具描述/降级提示）。默认 False。"""
+        return False
+
     @property
     def is_running(self) -> bool:
         return self._running
@@ -153,6 +174,12 @@ class BaseChannel(ABC):
             if response and response.strip():
                 await self.send(chat_id, response.strip())
                 return response
+
+        except asyncio.CancelledError:
+            # 被抢占取消（用户连发多条消息，后一条的 _preempt_run 取消了本 dispatch
+            # 的 agent.chat()）。agent 层已落盘中断标记到 session。
+            # 这里不发送任何回复——新消息会被独立处理。
+            pass
 
         except Exception as e:
             logger.error(f"[{self.name}] Error processing message: {e}")

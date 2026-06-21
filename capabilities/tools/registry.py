@@ -44,6 +44,10 @@ class ToolRegistry:
     def list_tools(self) -> List[str]:
         return list(self._tools.keys())
 
+    def all_tools(self) -> List[BaseTool]:
+        """返回所有已注册的工具实例(用于批量调用 cleanup 等钩子)。"""
+        return list(self._tools.values())
+
     def list_by_layer(self) -> Dict[str, List[str]]:
         layers: Dict[str, List[str]] = {"builtin": [], "mcp": [], "workflow": []}
         for name, layer in self._layers.items():

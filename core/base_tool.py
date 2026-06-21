@@ -53,6 +53,13 @@ class BaseTool(ABC):
     async def execute(self, **kwargs: Any) -> Any:
         pass
 
+    async def cleanup(self) -> None:
+        """资源清理钩子(agent 关闭时由 CapabilityRegistry.cleanup 调用)。
+
+        默认空实现。持有后台资源(子进程、连接池等)的子类按需覆写。
+        """
+        pass
+
     def to_langchain_tool(self):
         """转换为 LangChain StructuredTool 格式"""
         from langchain_core.tools import StructuredTool

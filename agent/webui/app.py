@@ -7,14 +7,21 @@ Capricorn WebUI
 
 import html
 import json
+import os
 import re
+import threading
 import requests
 import streamlit as st
 import uuid
 
 # ── 配置 ────────────────────────────────────────────
 
-API_BASE = st.secrets.get("api_base", "http://127.0.0.1:8080")
+# st.secrets.get() 在完全没有 secrets.toml 文件时会抛 StreamlitSecretNotFoundError
+# （默认值仅在「文件存在但 key 缺失」时生效）。这里 try 兜底 + 环境变量回退。
+try:
+    API_BASE = st.secrets.get("api_base") or os.environ.get("GATEWAY_API_BASE", "http://127.0.0.1:8080")
+except Exception:
+    API_BASE = os.environ.get("GATEWAY_API_BASE", "http://127.0.0.1:8080")
 
 st.set_page_config(page_title="Capricorn", page_icon="🤖", layout="wide")
 
@@ -141,13 +148,25 @@ def _send(prompt, images=None, attachments=None):
     return "**连接失败:** Gateway 未启动"
 
 
-def _send_streaming(prompt, images=None, attachments=None):
-    """连接 /chat/stream SSE，实时展示执行步骤，返回 (最终回复, 步骤列表)"""
-    payload = {"prompt": prompt, "thread_id": st.session_state.current_thread_id}
-    if images:
-        payload["images"] = images
-    if attachments:
-        payload["attachments"] = attachments
+def _stream_worker(payload, state, lock):
+    """后台线程：连接 /chat/stream SSE，把进度行 / 最终回复写进共享 state。
+
+    线程里**不调任何 Streamlit API**（不在主线程），只写纯 Python 数据。
+    主脚本 + 轮询片段通过 st.session_state._stream 读这些数据渲染。
+
+    state 结构（线程间共享，用 lock 保护写）：
+        {
+          "running": bool,         # 线程是否还在跑
+          "progress": list[str],   # 进度行（实时增长）
+          "response": str,         # 最终回复（done 后填）
+          "error": str | None,     # 错误/中断信息
+        }
+    """
+    import time as _time
+
+    def _set(**kw):
+        with lock:
+            state.update(kw)
 
     try:
         resp = requests.post(
@@ -155,20 +174,20 @@ def _send_streaming(prompt, images=None, attachments=None):
             stream=True, timeout=500,
             headers={"Accept": "text/event-stream"},
         )
-    except Exception:
-        return "**连接失败:** Gateway 未启动", []
+    except Exception as e:
+        _set(running=False, error=f"**连接失败:** Gateway 未启动 ({e})")
+        return
 
     if resp.status_code != 200:
         try:
-            return f"**错误:** {resp.json().get('error', '未知错误')}", []
+            msg = resp.json().get("error", "未知错误")
         except Exception:
-            return f"**错误:** HTTP {resp.status_code}", []
+            msg = f"HTTP {resp.status_code}"
+        _set(running=False, error=f"**错误:** {msg}")
+        return
 
     progress_lines = []
     response_text = ""
-    placeholder = st.empty()
-
-    # Buffer-based SSE 解析（比 iter_lines 更可靠）
     buffer = ""
 
     def _drain_stream():
@@ -237,43 +256,24 @@ def _send_streaming(prompt, images=None, attachments=None):
                 elif event_type == "error":
                     return "error", data.get("error", "未知错误")
 
-                # 实时更新进度展示（最近 8 条，用 <br> 换行）
-                if progress_lines:
-                    display = progress_lines[-8:]
-                    placeholder.markdown(
-                        "<br>".join(
-                            f"<span style='color: #888; font-size: 0.85em;'>"
-                            f"{_escape_progress(l)}"
-                            f"</span>"
-                            for l in display
-                        ),
-                        unsafe_allow_html=True,
-                    )
-        return "incomplete", None  # 流读完但没收到 done（被截断）
+                # 实时把进度同步到共享 state（轮询片段会读它渲染）
+                with lock:
+                    state["progress"] = list(progress_lines)
+        return "incomplete", None
 
-    # 连接中断（ChunkedEncodingError / ConnectionError）自动重试最多 3 次
-    import time as _time
     stream_retries = 3
     final_state, final_err = "incomplete", None
     for attempt in range(stream_retries):
         try:
             final_state, final_err = _drain_stream()
             resp.close()
-            break  # 没抛异常就不重试（done / error / incomplete 都算本轮正常退出）
+            break
         except (requests.exceptions.ChunkedEncodingError,
                 requests.exceptions.ConnectionError) as e:
             resp.close()
             final_err = f"{type(e).__name__}: {e}"
             if attempt < stream_retries - 1:
-                wait = 2 * (attempt + 1)  # 2s, 4s
-                placeholder.markdown(
-                    f"<span style='color: #e67e22; font-size: 0.85em;'>"
-                    f"⚠️ 连接中断（{type(e).__name__}），{wait}s 后重试"
-                    f"... ({attempt + 1}/{stream_retries})"
-                    f"</span>",
-                    unsafe_allow_html=True,
-                )
-                _time.sleep(wait)
+                _time.sleep(2 * (attempt + 1))
                 try:
                     resp = requests.post(
                         f"{API_BASE}/chat/stream", json=payload,
@@ -281,24 +281,42 @@ def _send_streaming(prompt, images=None, attachments=None):
                         headers={"Accept": "text/event-stream"},
                     )
                 except Exception:
-                    break  # 重连都失败，跳出循环走中断提示
-            else:
-                pass  # 重试用尽，跳出走中断提示
+                    break
+            # 重试用尽 → 走中断提示
 
-    placeholder.empty()
-
-    # 正常完成
     if final_state == "done":
-        return response_text or "（无响应）", progress_lines
-    # 服务端显式错误
-    if final_state == "error":
-        return f"**错误:** {final_err}", progress_lines
-    # 连接中断 / 流被截断（重试用尽或未收到 done）
-    st.error(
-        f"⚠️ 连接中断，未能获取完整回复。"
-        f"（已重试 {stream_retries} 次，最后错误：{final_err or '响应被截断'}）"
-    )
-    return response_text or "**连接中断，未能获取完整回复。**", progress_lines
+        _set(running=False, response=response_text or "（无响应）")
+    elif final_state == "error":
+        _set(running=False, error=f"**错误:** {final_err}", response=response_text)
+    else:
+        _set(
+            running=False,
+            error=f"**连接中断，未能获取完整回复。**（最后错误：{final_err or '响应被截断'}）",
+            response=response_text,
+        )
+
+
+def _start_stream_thread(prompt, images=None, attachments=None):
+    """启动后台线程跑 SSE，主脚本立即返回（非阻塞）。
+
+    把共享状态存进 st.session_state._stream，轮询片段读它渲染进度 / 收尾。
+    返回 True 表示已启动。
+    """
+    payload = {"prompt": prompt, "thread_id": st.session_state.current_thread_id}
+    if images:
+        payload["images"] = images
+    if attachments:
+        payload["attachments"] = attachments
+
+    lock = threading.Lock()
+    state = {"running": True, "progress": [], "response": "", "error": None}
+    st.session_state._stream = state
+    st.session_state._stream_lock = lock
+
+    t = threading.Thread(target=_stream_worker, args=(payload, state, lock), daemon=True)
+    st.session_state._stream_thread = t
+    t.start()
+    return True
 
 
 def _render_message(msg):
@@ -422,8 +440,16 @@ with st.sidebar:
 
 # ── 主内容区 ────────────────────────────────────────
 
-chat_response = st.chat_input("输入消息...", accept_file="multiple")
+# agent 正在跑（后台线程在读 SSE）——此时主脚本空闲，所有 widget 真正可点。
+# 这是非阻塞模型的核心：_stream_worker 在后台线程读 SSE，主脚本只读它的状态。
+_stream = st.session_state.get("_stream")
+_stream_active = bool(_stream and _stream.get("running"))
 
+# 终止语义：WebUI 不提供停止按钮。
+# 当上一轮还在跑、用户又发送新消息时，agent 层的 _preempt_run() 会自动
+# 取消旧 run 并立即处理新消息（旧 run 在 CancelledError 分支落盘 +
+# 追加「[已中断]」标记）。所以这里发送按钮保持原生行为即可。
+chat_response = st.chat_input("输入消息...", accept_file="multiple")
 if chat_response:
     prompt = chat_response.text or ""
     if not prompt.strip() and not chat_response.files:
@@ -458,14 +484,36 @@ if chat_response:
         st.session_state.messages.append({"role": "user", "content": prompt})
     st.session_state.agent_active = True
     st.session_state.current_progress = []
-    # 用和 elif 相同的方式渲染所有消息（避免 Streamlit 元素不匹配导致 ghost）
+
+    # 启动后台线程跑 SSE（非阻塞），立即 rerun —— 主脚本永不卡住
+    _start_stream_thread(prompt, images=images, attachments=attachments)
+    st.rerun()
+
+# ── 后台线程活跃时：渲染历史（实时进度由 _poll_stream fragment 负责画）─────
+elif _stream_active:
+    # 只渲染已有的历史消息。
+    # 实时进度不在这里画 —— 交给文件末尾的 _poll_stream fragment 自渲染，
+    # 这样刷新进度只需要 fragment 局部 rerun，不用 full-app rerun
+    # （避免 run_every 定时器打到已销毁 fragment 的「孤儿」告警）。
     for msg in st.session_state.messages:
         _render_message(msg)
-    with st.chat_message("assistant"):
-        response, steps = _send_streaming(prompt, images=images, attachments=attachments)
-    msg = {"role": "assistant", "content": response}
-    if steps:
-        msg["steps"] = steps
+
+# ── 后台线程刚结束：收尾，把结果写成 assistant 消息 ────
+elif _stream and not _stream.get("running") and st.session_state.get("agent_active"):
+    _lock = st.session_state.get("_stream_lock")
+    with _lock:
+        response = _stream.get("response") or ""
+        progress = list(_stream.get("progress", []))
+        error = _stream.get("error")
+    # 清理后台线程状态
+    st.session_state.pop("_stream", None)
+    st.session_state.pop("_stream_lock", None)
+    st.session_state.pop("_stream_thread", None)
+
+    content = error or response or "（无响应）"
+    msg = {"role": "assistant", "content": content}
+    if progress:
+        msg["steps"] = progress
     st.session_state.messages.append(msg)
     st.session_state.agent_active = False
     st.rerun()
@@ -475,7 +523,7 @@ elif st.session_state.messages:
     for msg in st.session_state.messages:
         _render_message(msg)
 
-    # 如果 agent 还在后台运行且响应尚未到达，显示思考中
+    # 断连续跑场景：后台 agent 还在跑（SSE 已断），靠服务端 active 查询兜底
     if st.session_state.get("agent_active") and st.session_state.messages and st.session_state.messages[-1]["role"] == "user":
         progress = st.session_state.get("current_progress", [])
         with st.chat_message("assistant"):
@@ -539,65 +587,115 @@ else:
         st.session_state.messages.append({"role": "user", "content": p})
         st.session_state.agent_active = True
         st.session_state.current_progress = []
-        for msg in st.session_state.messages:
-            _render_message(msg)
-        with st.chat_message("assistant"):
-            r, steps = _send_streaming(p)
-        msg = {"role": "assistant", "content": r}
-        if steps:
-            msg["steps"] = steps
-        st.session_state.messages.append(msg)
-        st.session_state.agent_active = False
+        # 启动后台线程，立即 rerun
+        _start_stream_thread(p)
         st.rerun()
 
 
+# ── 后台 SSE 线程状态轮询（fragment 自渲染，避免 full rerun 孤儿告警）─────
+# 关键设计：这个 fragment 把「进度展示」直接画在自己的 render context 里，
+# 并用 fragment 局部 st.rerun()（只刷新 fragment，不是 full-app）来刷新。
+#
+# 为什么不能用 full st.rerun()：旧实现里 fragment 调 full st.rerun() 会销毁整个
+# fragment 树，而 run_every 的定时器仍挂在被销毁的 fragment id 上 → 每秒刷
+# "The fragment with id ... does not exist anymore" 告警。
+# fragment 内部的 st.rerun() 默认只重跑 fragment 自身，不碰主脚本，不会孤儿。
+#
+# 完成收尾（把结果落成 assistant 消息）仍由主脚本做——fragment 检测到线程
+# 结束时触发一次 full rerun，让主脚本走到收尾分支把结果落盘成消息。
+
+@st.fragment(run_every=1)
+def _poll_stream():
+    _s = st.session_state.get("_stream")
+    if not _s:
+        return
+    _lock = st.session_state.get("_stream_lock")
+
+    running = bool(_s.get("running"))
+    # ── 还在跑：在 fragment 里画实时进度（fragment 局部刷新，不 full rerun）──
+    if running:
+        with st.chat_message("assistant"):
+            progress = []
+            if _lock:
+                with _lock:
+                    progress = list(_s.get("progress", []))
+            if progress:
+                display = progress[-8:]
+                st.markdown(
+                    "<br>".join(
+                        f"<span style='color: #888; font-size: 0.85em;'>"
+                        f"{_escape_progress(l)}"
+                        f"</span>"
+                        for l in display
+                    ),
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    "<span style='color: #888; font-size: 0.9em;'>🧠 思考中...</span>",
+                    unsafe_allow_html=True,
+                )
+        return  # 不 full rerun —— fragment 自己会被 run_every 再次刷新
+
+    # ── 线程刚结束：触发一次 full rerun，让主脚本走收尾分支 ──
+    # （只在线程刚 running→done 这一拍触发；收尾分支会清掉 _stream，
+    #  之后这里 _s 为 None 直接 return，不再重复 full rerun）
+    if st.session_state.get("agent_active"):
+        st.rerun()
+
+_poll_stream()
+
+
 # ── 通知轮询 ────────────────────────────────────────
+# 注意：内部用 fragment 局部 st.rerun()（只刷 fragment）。绝不在 fragment 里
+# 调 full st.rerun()，否则 run_every 定时器会打到已销毁的 fragment → 孤儿告警。
 
-try:
-    @st.fragment(run_every="10s")
-    def _poll():
-        try:
-            resp = requests.get(f"{API_BASE}/notifications?unread=true&limit=10", timeout=5)
-            n = len(resp.json().get("notifications", []))
-            if n > st.session_state.unread_count:
-                st.toast(f"📬 {n - st.session_state.unread_count} 条新通知")
-                st.session_state.unread_count = n
-                st.rerun()
-            st.session_state.unread_count = n
-        except Exception:
-            pass
-    _poll()
-except Exception:
-    pass
+@st.fragment(run_every="10s")
+def _poll():
+    try:
+        resp = requests.get(f"{API_BASE}/notifications?unread=true&limit=10", timeout=5)
+        n = len(resp.json().get("notifications", []))
+        if n > st.session_state.unread_count:
+            st.toast(f"📬 {n - st.session_state.unread_count} 条新通知")
+        st.session_state.unread_count = n
+    except Exception:
+        pass
 
-# ── Agent 状态轮询 ──────────────────────────────────────
+_poll()
 
-try:
-    @st.fragment(run_every="3s")
-    def _poll_agent():
-        if not st.session_state.get("agent_active"):
-            return
-        tid = st.session_state.current_thread_id
-        try:
-            resp = requests.get(f"{API_BASE}/threads/{tid}/active", timeout=5)
-            if resp and resp.status_code == 200:
-                data = resp.json()
-                if data.get("active", False):
-                    # 仍在运行 — 同步进度显示
-                    new_progress = data.get("progress", [])
-                    if new_progress != st.session_state.get("current_progress", []):
-                        st.session_state.current_progress = new_progress
-                        st.rerun()
-                else:
-                    # agent 已完成 — 加载完整历史并附带进度
-                    st.session_state.agent_active = False
-                    progress = st.session_state.pop("current_progress", [])
-                    st.session_state.messages = _load_history(tid)
-                    if progress and st.session_state.messages and st.session_state.messages[-1]["role"] == "assistant":
-                        st.session_state.messages[-1]["steps"] = progress
-                    st.rerun()
-        except Exception:
-            pass
-    _poll_agent()
-except Exception:
-    pass
+
+# ── 断连续跑兜底轮询（active 查询）──────────────────────
+# 当 _stream 不存在但 agent_active 仍 True（SSE 断连后台续跑场景），
+# 靠服务端 active 查询收尾。同样避免 fragment 内 full rerun：只在状态真变化时
+# 写 session_state，由后续交互自然刷新；完成时打 toast 提示。
+#
+# 注意：这里只在「agent 完成」这一拍触发一次 full rerun（极低频），
+# 不会像旧实现那样每秒 full rerun。
+
+@st.fragment(run_every="3s")
+def _poll_agent():
+    if not st.session_state.get("agent_active"):
+        return
+    if st.session_state.get("_stream"):
+        return  # 后台线程还在，交给 _poll_stream
+    tid = st.session_state.current_thread_id
+    try:
+        resp = requests.get(f"{API_BASE}/threads/{tid}/active", timeout=5)
+        if resp and resp.status_code == 200:
+            data = resp.json()
+            if data.get("active", False):
+                new_progress = data.get("progress", [])
+                if new_progress != st.session_state.get("current_progress", []):
+                    st.session_state.current_progress = new_progress
+            else:
+                # agent 已完成 — 加载完整历史并附带进度，然后 full rerun 收尾
+                st.session_state.agent_active = False
+                progress = st.session_state.pop("current_progress", [])
+                st.session_state.messages = _load_history(tid)
+                if progress and st.session_state.messages and st.session_state.messages[-1]["role"] == "assistant":
+                    st.session_state.messages[-1]["steps"] = progress
+                st.rerun()  # agent 完成（低频）→ 一次 full rerun 让 UI 落定
+    except Exception:
+        pass
+
+_poll_agent()

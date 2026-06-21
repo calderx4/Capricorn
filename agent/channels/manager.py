@@ -76,6 +76,38 @@ class ChannelManager:
         logger.warning(f"[ChannelManager] channel '{channel_name}' not found")
         return False
 
+    async def send_file(
+        self, channel_name: str, chat_id: str, file_path: str, filename: str | None = None
+    ) -> bool:
+        """通过指定 channel 发送文件/图片（用于 deliver_file 工具等场景）。
+
+        Args:
+            channel_name: channel 名称（如 "feishu"）
+            chat_id: 平台侧的会话 ID
+            file_path: 待发送文件的本地路径
+            filename: 展示给用户的文件名（None 时由 channel 取 basename）
+
+        Returns:
+            True 发送成功，False 失败（channel 未找到 / 不支持 / 发送异常）
+        """
+        for ch in self.channels:
+            if ch.name == channel_name:
+                try:
+                    ok = await ch.send_file(chat_id, file_path, filename)
+                    if not ok:
+                        logger.warning(
+                            f"[ChannelManager] send_file via '{channel_name}' to {chat_id} "
+                            f"returned False (unsupported or failed)"
+                        )
+                    return bool(ok)
+                except Exception as e:
+                    logger.error(
+                        f"[ChannelManager] send_file via '{channel_name}' to {chat_id} failed: {e}"
+                    )
+                    return False
+        logger.warning(f"[ChannelManager] channel '{channel_name}' not found")
+        return False
+
     async def start_all(self) -> None:
         """启动所有已加载的 channel。"""
         if not self.channels:

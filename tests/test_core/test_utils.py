@@ -15,6 +15,7 @@ from core.utils import (
     compute_excluded_tools,
     load_class_from_file,
     load_module_from_file,
+    repair_dangling_tool_calls,
 )
 
 
@@ -147,3 +148,129 @@ class TestLoadModuleFromFile:
         py_file.write_text("VALUE = 99\n", encoding="utf-8")
         mod = load_module_from_file(py_file)
         assert mod.VALUE == 99
+
+
+class TestRepairDanglingToolCalls:
+    """消息序列自愈：补悬空 tool_use、降级孤儿 tool_result。"""
+
+    # ── BaseMessage（LangChain）形态 ──────────────────────
+
+    def test_dangling_aime_message_gets_fallback_result(self):
+        """悬空 tool_use：AIMessage 有 tool_call 但无对应 ToolMessage。"""
+        from langchain_core.messages import (
+            HumanMessage, AIMessage, ToolMessage,
+        )
+        messages = [
+            HumanMessage(content="hi"),
+            AIMessage(content="", tool_calls=[{"id": "c1", "name": "exec", "args": {}}]),
+            # 没有 c1 的 ToolMessage
+            HumanMessage(content="next"),
+        ]
+        repaired = repair_dangling_tool_calls(messages)
+        # 多出一条 ToolMessage，且紧跟在 AIMessage 之后
+        assert len(repaired) == 4
+        assert isinstance(repaired[2], ToolMessage)
+        assert repaired[2].tool_call_id == "c1"
+        assert "Error" in repaired[2].content
+        # 后续消息保留
+        assert isinstance(repaired[3], HumanMessage)
+
+    def test_complete_sequence_is_idempotent(self):
+        """序列完整时不改动。"""
+        from langchain_core.messages import (
+            HumanMessage, AIMessage, ToolMessage,
+        )
+        messages = [
+            HumanMessage(content="hi"),
+            AIMessage(content="", tool_calls=[{"id": "c1", "name": "exec", "args": {}}]),
+            ToolMessage(content="done", tool_call_id="c1"),
+            AIMessage(content="ok"),
+        ]
+        repaired = repair_dangling_tool_calls(messages)
+        assert len(repaired) == len(messages)
+
+    def test_multiple_dangling_calls_one_ai_message(self):
+        """同一条 AIMessage 发起多个悬空调用 → 每个都补一条。"""
+        from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
+        messages = [
+            AIMessage(content="", tool_calls=[
+                {"id": "a", "name": "read_file", "args": {}},
+                {"id": "b", "name": "exec", "args": {}},
+            ]),
+        ]
+        repaired = repair_dangling_tool_calls(messages)
+        # 1 AI + 2 补的 ToolMessage
+        assert len(repaired) == 3
+        ids = {m.tool_call_id for m in repaired if isinstance(m, ToolMessage)}
+        assert ids == {"a", "b"}
+
+    def test_dangling_after_some_completed(self):
+        """一条 AI 消息里部分 call 有结果、部分没有。"""
+        from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
+        messages = [
+            AIMessage(content="", tool_calls=[
+                {"id": "ok", "name": "exec", "args": {}},
+                {"id": "missing", "name": "read_file", "args": {}},
+            ]),
+            ToolMessage(content="done", tool_call_id="ok"),
+        ]
+        repaired = repair_dangling_tool_calls(messages)
+        # 补 missing，不动 ok
+        assert len(repaired) == 3
+        repaired_ids = {m.tool_call_id for m in repaired if isinstance(m, ToolMessage)}
+        assert repaired_ids == {"ok", "missing"}
+
+    # ── dict（session）形态 ──────────────────────────────
+
+    def test_dict_form_dangling_repair(self):
+        """session dict 形态：补出来的也是 dict。"""
+        messages = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "name": "exec", "args": {}}
+            ]},
+            {"role": "user", "content": "again"},
+        ]
+        repaired = repair_dangling_tool_calls(messages)
+        assert len(repaired) == 4
+        inserted = repaired[2]
+        assert isinstance(inserted, dict)
+        assert inserted["role"] == "tool"
+        assert inserted["tool_call_id"] == "c1"
+        assert "Error" in inserted["content"]
+
+    def test_dict_form_complete_idempotent(self):
+        messages = [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "name": "exec", "args": {}}
+            ]},
+            {"role": "tool", "content": "ok", "tool_call_id": "c1"},
+        ]
+        assert len(repair_dangling_tool_calls(messages)) == len(messages)
+
+    # ── 孤儿 tool_result 降级 ────────────────────────────
+
+    def test_orphan_tool_result_demoted(self):
+        """孤儿 ToolMessage（找不到发起它的 AI 消息）→ 降级为 HumanMessage。"""
+        from langchain_core.messages import HumanMessage, ToolMessage
+        messages = [
+            ToolMessage(content="orphan", tool_call_id="nobody_called_me"),
+            HumanMessage(content="hi"),
+        ]
+        repaired = repair_dangling_tool_calls(messages)
+        # 不应该再有 ToolMessage
+        assert not any(isinstance(m, ToolMessage) for m in repaired)
+        assert any(
+            isinstance(m, HumanMessage) and "orphan" in m.content
+            for m in repaired
+        )
+
+    # ── 边界 ─────────────────────────────────────────────
+
+    def test_empty_messages(self):
+        assert repair_dangling_tool_calls([]) == []
+
+    def test_no_tool_calls_at_all(self):
+        from langchain_core.messages import HumanMessage, AIMessage
+        messages = [HumanMessage(content="a"), AIMessage(content="reply")]
+        assert len(repair_dangling_tool_calls(messages)) == 2

@@ -1,6 +1,6 @@
 [project]
 name = "capricorn"
-version = "0.1.0"
+version = "0.2.0"
 description = "原生 Function Calling 驱动的轻量通用 Agent Runtime — Capricorn-x（通用）+ Capricorn-v（垂直）合并版"
 readme = "README.md"
 license = {text = "MIT"}
@@ -26,6 +26,8 @@ dependencies = [
     "mcp>=1.0.0",
     "PyYAML>=6.0.0",
     "python-dotenv>=1.0.0",
+    "prompt_toolkit>=3.0.0",
+    "rich>=13.0.0",
 ]
 
 [project.optional-dependencies]

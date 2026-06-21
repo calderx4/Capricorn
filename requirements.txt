@@ -8,6 +8,10 @@ mcp>=1.0.0
 PyYAML>=6.0.0
 python-dotenv>=1.0.0
 
+# CLI (interactive TUI: 异步输入 / 实时进度渲染 / 中断)
+prompt_toolkit>=3.0.0
+rich>=13.0.0
+
 # Testing dependencies
 pytest>=8.0.0
 pytest-asyncio>=0.23.0

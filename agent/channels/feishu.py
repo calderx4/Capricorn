@@ -20,9 +20,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
+import os
 import re
 import threading
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
@@ -34,6 +37,10 @@ from agent.channels import BaseChannel
 try:
     import lark_oapi as lark
     from lark_oapi.api.im.v1 import (
+        CreateFileRequest,
+        CreateFileRequestBody,
+        CreateImageRequest,
+        CreateImageRequestBody,
         CreateMessageReactionRequest,
         CreateMessageReactionRequestBody,
         CreateMessageRequest,
@@ -81,6 +88,19 @@ _MAGIC_MAP = {
 
 _IMAGE_DOWNLOAD_TIMEOUT = 30  # 图片下载超时（秒）
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 图片大小上限 10MB
+_MAX_FILE_BYTES = 30 * 1024 * 1024  # 文件/图片上传上限 30MB（飞书流式上传约 30MB）
+
+# 飞书 im.file.create 的 file_type 白名单（扩展名 → file_type）；未知扩展名回落 stream
+# 注：图片（png/jpg/gif/...）在 send_file 里走 image 通道，不会进到这里
+_FEISHU_FILE_TYPE_MAP = {
+    "pdf": "pdf",
+    "xls": "xls", "xlsx": "xls",
+    "ppt": "ppt", "pptx": "ppt",
+    "doc": "doc", "docx": "doc",
+    "mp4": "mp4",
+    "opus": "opus",
+    "json": "json",
+}
 
 FEISHU_MAX_CONTENT_LEN = 28000  # 飞书 Interactive Card 内容长度上限（留余量）
 
@@ -347,6 +367,161 @@ class FeishuChannel(BaseChannel):
         except Exception as e:
             logger.error(f"[Feishu] Send error: {e}")
             return False
+
+    # ── 发送文件/图片 ──────────────────────────────────
+
+    async def send_file(self, chat_id: str, file_path: str, filename: str | None = None) -> bool:
+        """发送文件/图片到飞书会话（由 deliver_file 工具经 ChannelManager 调用）。
+
+        判定逻辑：
+        - 图片（png/jpg/jpeg/gif/webp/bmp，按 magic bytes / 扩展名）→ 上传为 image，
+          以 image 消息发送（对话内直接预览）。
+        - 其他文件 → 上传为 file，以 file 消息发送（显示为可下载附件）。
+
+        Returns: True 成功，False 失败（client 未就绪 / 文件不可读 / 超限 / 上传/发送失败）。
+        """
+        if not self._client:
+            logger.warning("[Feishu] send_file: client not initialized")
+            return False
+
+        loop = asyncio.get_running_loop()
+
+        # 读字节（同步 IO 丢线程池）
+        try:
+            data = await loop.run_in_executor(None, self._read_file_bytes, file_path)
+        except Exception as e:
+            logger.error(f"[Feishu] send_file: read {file_path} failed: {e}")
+            return False
+        if data is None:
+            return False  # _read_file_bytes 已 log 具体原因
+
+        display_name = filename or os.path.basename(file_path)
+        is_img = self._is_image(file_path, data)
+        receive_id_type = "chat_id" if chat_id.startswith("oc_") else "open_id"
+
+        try:
+            if is_img:
+                image_key = await loop.run_in_executor(None, self._upload_image_sync, data)
+                if not image_key:
+                    return False
+                content = json.dumps({"image_key": image_key})
+                msg_type = "image"
+            else:
+                file_key = await loop.run_in_executor(
+                    None, self._upload_file_sync, data, display_name
+                )
+                if not file_key:
+                    return False
+                content = json.dumps({"file_key": file_key})
+                msg_type = "file"
+
+            ok = await loop.run_in_executor(
+                None, self._send_message_sync, receive_id_type, chat_id, msg_type, content
+            )
+            if ok:
+                logger.info(
+                    f"[Feishu] send_file ok: {display_name} ({msg_type}, "
+                    f"{len(data)} bytes) -> {chat_id}"
+                )
+            return ok
+        except Exception as e:
+            logger.error(f"[Feishu] send_file error: {e}")
+            return False
+
+    @property
+    def supports_file_delivery(self) -> bool:
+        return True
+
+    def _read_file_bytes(self, file_path: str) -> bytes | None:
+        """同步读取文件字节，带存在性 + 大小校验。返回 None 表示不可用（已 log）。"""
+        p = Path(file_path)
+        if not p.exists():
+            logger.warning(f"[Feishu] send_file: file not found: {file_path}")
+            return None
+        if not p.is_file():
+            logger.warning(f"[Feishu] send_file: not a file: {file_path}")
+            return None
+        size = p.stat().st_size
+        if size > _MAX_FILE_BYTES:
+            logger.warning(
+                f"[Feishu] send_file: too large {size} bytes (max {_MAX_FILE_BYTES})"
+            )
+            return None
+        return p.read_bytes()
+
+    @staticmethod
+    def _is_image(path: str, data: bytes) -> bool:
+        """按 magic bytes / 扩展名判定是否为图片。magic bytes 优先。"""
+        for magic in _MAGIC_MAP:
+            if data.startswith(magic):
+                return True
+        ext = os.path.splitext(path)[1].lower().lstrip(".")
+        return ext in _IMAGE_MIME_MAP
+
+    @staticmethod
+    def _feishu_file_type(filename: str) -> str:
+        """飞书 im.file.create 的 file_type（白名单），未知扩展名回落 stream。"""
+        ext = os.path.splitext(filename)[1].lower().lstrip(".")
+        return _FEISHU_FILE_TYPE_MAP.get(ext, "stream")
+
+    def _upload_image_sync(self, data: bytes) -> str | None:
+        """同步上传图片，返回 image_key 或 None。"""
+        if not self._client:
+            return None
+        try:
+            request = (
+                CreateImageRequest.builder()
+                .request_body(
+                    CreateImageRequestBody.builder()
+                    .image_type("message")
+                    .image(io.BytesIO(data))
+                    .build()
+                )
+                .build()
+            )
+            response = self._client.im.v1.image.create(request)
+            if not response.success():
+                logger.warning(
+                    f"[Feishu] image upload failed: code={response.code}, msg={response.msg}"
+                )
+                return None
+            image_key = response.data.image_key
+            logger.debug(f"[Feishu] image uploaded: {image_key}, size={len(data)} bytes")
+            return image_key
+        except Exception as e:
+            logger.error(f"[Feishu] image upload error: {e}")
+            return None
+
+    def _upload_file_sync(self, data: bytes, filename: str) -> str | None:
+        """同步上传文件，返回 file_key 或 None。"""
+        if not self._client:
+            return None
+        try:
+            request = (
+                CreateFileRequest.builder()
+                .request_body(
+                    CreateFileRequestBody.builder()
+                    .file_type(self._feishu_file_type(filename))
+                    .file_name(filename)
+                    .file(io.BytesIO(data))
+                    .build()
+                )
+                .build()
+            )
+            response = self._client.im.v1.file.create(request)
+            if not response.success():
+                logger.warning(
+                    f"[Feishu] file upload failed: code={response.code}, msg={response.msg}"
+                )
+                return None
+            file_key = response.data.file_key
+            logger.debug(
+                f"[Feishu] file uploaded: {file_key}, name={filename}, size={len(data)} bytes"
+            )
+            return file_key
+        except Exception as e:
+            logger.error(f"[Feishu] file upload error: {e}")
+            return None
 
     # ── 接收消息 ──────────────────────────────────────
 

@@ -67,6 +67,27 @@ async def security_headers_middleware(request, handler):
     return resp
 
 
+def _make_cors_middleware(allowed_origin: str):
+    """CORS 中间件：仅放行单个 origin（WebUI 的 streamlit 端口）。
+
+    预留给浏览器侧直接 fetch gateway 的场景（当前 WebUI 走 streamlit 服务端
+    转发，未必需要；但保留以便将来前端直连）。仅在 webui=True 时启用，
+    且只允许本机 streamlit 那一个 origin，把暴露面限制到最小。
+    OPTIONS 预检直接短路返回 204。
+    """
+    @web.middleware
+    async def _cors(request, handler):
+        if request.method == "OPTIONS":
+            resp = web.Response(status=204)
+        else:
+            resp = await handler(request)
+        resp.headers["Access-Control-Allow-Origin"] = allowed_origin
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+        return resp
+    return _cors
+
+
 class Gateway:
     """HTTP Gateway 服务"""
 
@@ -113,6 +134,13 @@ class Gateway:
         if self._api_key:
             middlewares.append(self._make_auth_middleware())
 
+        # WebUI（streamlit）跨端口访问 gateway → 浏览器 JS 需要 CORS。
+        # 仅 webui=True 时启用，且只放行 streamlit 那一个本机 origin。
+        if self.webui:
+            webui_origin = f"http://{self.host}:{self.port + 1}"
+            middlewares.append(_make_cors_middleware(webui_origin))
+            logger.info(f"[Gateway] CORS enabled for WebUI origin: {webui_origin}")
+
         app = web.Application(middlewares=middlewares, client_max_size=CLIENT_MAX_SIZE)
         app.add_routes([
             web.post("/chat", self._handle_chat),
@@ -123,6 +151,7 @@ class Gateway:
             web.get("/sessions", self._handle_sessions),
             web.get("/history/{thread_id}", self._handle_history),
             web.get("/threads/{thread_id}/active", self._handle_thread_active),
+            web.post("/threads/{thread_id}/stop", self._handle_thread_stop),
             web.delete("/sessions/{thread_id}", self._handle_session_delete),
             web.get("/jobs", self._handle_jobs),
             web.get("/health", self._handle_health),
@@ -223,13 +252,15 @@ class Gateway:
         if not self._acquire_agent_run_slot():
             return web.json_response({"error": "Too many concurrent agent runs"}, status=429)
         try:
-            lock = self._get_thread_lock(thread_id)
-            async with lock:
-                response = await self.agent.chat(
-                    prompt, thread_id=thread_id,
-                    images=images, attachments=attachments,
-                    source={"type": "gateway"},
-                )
+            # 不在同 thread 上加锁串行化 —— 抢占语义由 agent 层的 _preempt_run 保证：
+            # 同 thread 的新请求会取消并等待旧 run 在 run() 的 CancelledError 分支里
+            # 干净退出（落盘中断标记）。外层锁反而会让新请求阻塞在 chat() 之外，
+            # 永远触发不了抢占（实测退化为串行排队）。
+            response = await self.agent.chat(
+                prompt, thread_id=thread_id,
+                images=images, attachments=attachments,
+                source={"type": "gateway"},
+            )
             return web.json_response({"response": response})
         except Exception as e:
             logger.error(f"/chat error: {e}")
@@ -268,26 +299,30 @@ class Gateway:
 
         sink = QueueEventSink(maxsize=200)
         agent_task = None
-        self._thread_progress[thread_id] = []  # 每次新 streaming 请求重置
-        progress = self._thread_progress[thread_id]
 
         async def _run_agent():
             try:
-                lock = self._get_thread_lock(thread_id)
-                async with lock:
-                    # 包装 on_event：同时存储进度行，确保断连后仍可查询
-                    async def _on_event(event_type, data):
-                        self._append_progress(progress, event_type, data)
-                        await sink.emit(event_type, data)
-                    await self.agent.chat(
-                        prompt, thread_id=thread_id,
-                        images=images, attachments=attachments,
-                        on_event=_on_event,
-                        source={"type": "gateway"},
-                    )
+                # 不在同 thread 上加锁串行化 —— 抢占语义由 agent 层的 _preempt_run 保证。
+                # 旧 run 被 cancel 后收到 CancelledError 即停止发事件、不再写 progress，
+                # 所以这里直接重置 progress 列表即可，无需外层锁防交错（加锁反而会
+                # 阻止新请求进入 agent.chat，导致抢占失效、退化为串行排队）。
+                progress = []
+                self._thread_progress[thread_id] = progress
+                # 包装 on_event：同时存储进度行，确保断连后仍可查询
+                async def _on_event(event_type, data):
+                    self._append_progress(progress, event_type, data)
+                    await sink.emit(event_type, data)
+                await self.agent.chat(
+                    prompt, thread_id=thread_id,
+                    images=images, attachments=attachments,
+                    on_event=_on_event,
+                    source={"type": "gateway"},
+                )
             except asyncio.CancelledError:
-                logger.debug("SSE /chat/stream agent task cancelled")
-                await sink.emit("error", {"error": "Request cancelled"})
+                logger.debug("SSE /chat/stream agent task cancelled (stop/preempt)")
+                # agent.run() 的 CancelledError 分支已 emit response + run_end，
+                # 这里只补一个 cancelled 信号，让前端区分「用户/抢占终止」与「真出错」
+                await sink.emit("cancelled", {"reason": "Request cancelled"})
             except Exception as e:
                 logger.error(f"SSE /chat/stream agent error: {e}")
                 await sink.emit("error", {"error": "Internal server error"})
@@ -652,6 +687,23 @@ class Gateway:
             "active": active,
             "progress": self._thread_progress.get(thread_id, []),
         })
+
+    async def _handle_thread_stop(self, request: web.Request) -> web.Response:
+        """POST /threads/{thread_id}/stop — 主动终止正在跑的 agent run。
+
+        统一走 agent 层注册表（agent.get_active_run），覆盖前台 SSE run、
+        客户端断连后的后台续跑、以及未来 channel 直连路径。被取消的 run
+        会在 agent.run() 的 CancelledError 分支里落盘 + 追加中断标记。
+        """
+        thread_id = request.match_info["thread_id"]
+        if not THREAD_ID_RE.fullmatch(thread_id):
+            return web.json_response({"error": "Invalid thread_id"}, status=400)
+        task = self.agent.get_active_run(thread_id)
+        if task is None:
+            return web.json_response({"ok": True, "was_active": False})
+        task.cancel()
+        logger.info(f"[Stop] 取消 thread '{thread_id}' 的 agent run（用户主动终止）")
+        return web.json_response({"ok": True, "was_active": True})
 
     async def _handle_session_delete(self, request: web.Request) -> web.Response:
         """DELETE /sessions/{thread_id} — 删除会话"""

@@ -7,6 +7,7 @@ Executor - Agent 执行器
 - 资源管理
 """
 
+import asyncio
 from typing import Optional
 from pathlib import Path
 from contextvars import ContextVar
@@ -89,6 +90,7 @@ class CapricornAgent:
         self.history_log: Optional[HistoryLog] = None
         self._cron_scheduler = None
         self._notification_bus = None
+        self._channel_manager = None  # ChannelManager（deliver_file 工具发文件用，run.py 注入）
         self._bia_path: Optional[str] = None
         self._roles: dict = {}
         self._team_config: dict = {}
@@ -98,6 +100,12 @@ class CapricornAgent:
         self._vertical_dir: Optional[Path] = None     # active vertical 目录；None = 纯通用
         self._vertical_info: Optional[dict] = None    # {name, description} → prompt signal
         self._vertical_section: str = ""              # 注入 system prompt 的领域 signal
+
+        # 运行注册表：thread_id → 正在跑的 chat task。统一在 agent 层做，
+        # gateway/cli/webui/feishu/cron 都走 chat()，抢占语义对所有入口一致。
+        # 主防线在 agent 层；Gateway 的 _thread_locks 作为双保险。
+        self._active_runs: dict[str, asyncio.Task] = {}
+        self._run_lock = asyncio.Lock()
 
     @classmethod
     async def create(cls, config: Config, config_path: str = None, notification_bus=None) -> "CapricornAgent":
@@ -228,6 +236,16 @@ class CapricornAgent:
                             logger.warning(
                                 f"Role '{role_name}' whitelist has unregistered tools: {missing}"
                             )
+
+        # 6b. 注册 Deliver 工具（手动注册，需要 agent 引用读 source / channel_manager）
+        deliver_tool_path = BUILTIN_EXTENSIONS / "deliver_tools.py"
+        if deliver_tool_path.exists():
+            from core.utils import load_class_from_file
+            DeliverFileTool = load_class_from_file(deliver_tool_path, "DeliverFileTool")
+            self.capability_registry.tools.register(
+                DeliverFileTool(agent=self), layer="builtin"
+            )
+            logger.info("Deliver file tool registered")
 
         # 7. 初始化会话管理器
         self.session_manager = SessionManager(self.config.workspace)
@@ -370,6 +388,20 @@ class CapricornAgent:
         if llm_config.api_base:
             logger.debug(f"Using custom API base: {llm_config.api_base}")
 
+    def set_channel_manager(self, channel_manager) -> None:
+        """注入 ChannelManager（由 run.py 在加载渠道后调用）。
+
+        deliver_file 工具通过它把文件发到用户当前对话渠道。
+        """
+        self._channel_manager = channel_manager
+
+    def get_current_source(self) -> dict | None:
+        """读取当前对话来源（{type, chat_id}），供 deliver_file 等工具使用。
+
+        读的是 chat() 入口设置的 _current_source ContextVar（并发安全）。
+        """
+        return _current_source.get()
+
     async def chat(self, user_input: str, thread_id: str = "default",
                    images: list = None, attachments: list = None,
                    on_event=None, source: dict = None,
@@ -382,10 +414,54 @@ class CapricornAgent:
             source = {"type": "cli"} if thread_id == "default" else {"type": "gateway"}
         token = _current_source.set(source)
         try:
-            return await self._chat_inner(user_input, thread_id, images, attachments, on_event,
-                                          extra_system_prompt=extra_system_prompt)
+            # ── 抢占语义（统一覆盖所有入口：gateway/cli/webui/feishu/cron）──
+            # 同 thread_id 的旧 run 还没结束就来了新请求 → 取消旧 run 并等它
+            # 在 run() 的 CancelledError 分支里落盘 + 追加「[已中断]」标记。
+            # 这样 agent 下一轮读历史时知道上一轮中断在哪。
+            await self._preempt_run(thread_id)
+
+            current = asyncio.current_task()
+            async with self._run_lock:
+                self._active_runs[thread_id] = current
+            try:
+                return await self._chat_inner(user_input, thread_id, images, attachments, on_event,
+                                              extra_system_prompt=extra_system_prompt)
+            except asyncio.CancelledError:
+                # 被抢占取消（另一条新消息的 _preempt_run 取消了本 task）。
+                # session 已在 graph.run() 的 CancelledError 分支落盘中断标记。
+                # 这里返回空字符串，让调用方（channel/gateway/cli）静默跳过，
+                # 不对用户发送任何回复——新消息会被独立处理并得到回应。
+                return ""
+            finally:
+                async with self._run_lock:
+                    # 只在自己仍是注册者时清除（避免清掉抢占后立刻注册的新 task）
+                    if self._active_runs.get(thread_id) is current:
+                        self._active_runs.pop(thread_id, None)
         finally:
             _current_source.reset(token)
+
+    async def _preempt_run(self, thread_id: str) -> None:
+        """取消同 thread 的在跑 run 并等它退出（落盘完成）。
+
+        shield 保证即使外层把本 task 也取消了，旧 run 仍能跑完落盘。
+        旧 run 抛 CancelledError / 正常异常都吞掉——抢占方不关心它的结果，
+        只关心它已干净退出、session 状态已落盘。
+        """
+        async with self._run_lock:
+            prev = self._active_runs.get(thread_id)
+        if prev is None or prev.done():
+            return
+        logger.info(f"[Preempt] 取消 thread '{thread_id}' 的在跑 run，处理新请求")
+        prev.cancel()
+        try:
+            await asyncio.shield(prev)
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    def get_active_run(self, thread_id: str) -> "asyncio.Task | None":
+        """返回 thread 的在跑 run（未完成）；无则 None。供 Gateway /stop 端点等调用。"""
+        t = self._active_runs.get(thread_id)
+        return t if (t is not None and not t.done()) else None
 
     async def _chat_inner(self, user_input: str, thread_id: str,
                            images: list, attachments: list,
