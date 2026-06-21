@@ -1,0 +1,13 @@
+{
+  "note-mcp": {
+    "type": "stdio",
+    "command": "uvx",
+    "args": ["note-taking-mcp"],
+    "env": {
+      "NOTES_ROOT": "./workspace/notes"
+    },
+    "enabled": false,
+    "enabled_tools": ["*"],
+    "tool_timeout": 30
+  }
+}

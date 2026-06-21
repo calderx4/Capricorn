@@ -1,0 +1,11 @@
+name: archivist
+prompt: ../prompts/roles/archivist.md
+description: "笔记归档员 — 负责把零散信息整理成结构化笔记、维护标签与链接"
+tools:
+  - note_create
+  - note_search
+  - note_stats
+  - read_file
+  - write_file
+  - grep
+  - glob
